@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Interview Copilot — Web MVP</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --danger: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+    .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+    button, select {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600;
+    }
+    button.primary { background: var(--accent); color: #0f172a; border: none; }
+    button.danger { background: var(--danger); color: white; border: none; }
+    .grid { display: grid; grid-template-columns: 1fr 1.3fr; gap: 14px; height: calc(100vh - 180px); }
+    .panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 14px; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .panel h3 { margin: 0 0 10px; font-size: 0.9rem; color: var(--muted); text-transform: uppercase; }
+    .scroll { flex: 1; overflow-y: auto; font-size: 0.95rem; line-height: 1.5; white-space: pre-wrap; }
+    .interim { color: var(--muted); font-style: italic; }
+    .context-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+    textarea {
+      width: 100%; height: 70px; background: var(--card); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px; resize: none;
+    }
+    label.toggle { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--muted); }
+
+    /* Estilos para el historial acumulativo de respuestas */
+    .suggestion-card {
+      background: #0f172a; border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 6px; padding: 12px; margin-bottom: 12px;
+    }
+    .suggestion-header {
+      font-size: 0.85rem; font-weight: 700; color: var(--accent);
+      text-transform: uppercase; margin-bottom: 4px;
+    }
+    .suggestion-question {
+      font-size: 0.82rem; color: var(--muted); font-style: italic;
+      margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+    }
+    .suggestion-body { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+
+  <div class="toolbar">
+    <button id="btnStart" class="primary">Capturar Pestaña</button>
+    <button id="btnStop" class="danger" disabled>Detener</button>
+    <select id="langSelect">
+      <option value="es">Español (es)</option>
+      <option value="en">Inglés (en)</option>
+      <option value="multi">Multilingüe (auto)</option>
+    </select>
+    <button id="btnSuggest">Sugerir Respuesta (Ctrl + Espacio)</button>
+    <button id="btnClear">Limpiar Historial</button>
+    <label class="toggle">
+      <input type="checkbox" id="autoTrigger" checked /> Auto-responder automático
+    </label>
+    <span id="status" style="margin-left:auto; color:var(--muted); font-size:0.85rem;">Listo</span>
+  </div>
+
+  <div class="context-grid">
+    <textarea id="cvContext" placeholder="Pega aquí tu resumen profesional / proyectos clave..."></textarea>
+    <textarea id="jobDesc" placeholder="Pega aquí la descripción de la vacante..."></textarea>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <h3>Transcripción del Entrevistador</h3>
+      <div id="transcriptBox" class="scroll"></div>
+    </div>
+    <div class="panel">
+      <h3>Respuestas Sugeridas (Historial en Tiempo Real)</h3>
+      <div id="suggestionBox" class="scroll"></div>
+    </div>
+  </div>
+
+  <script>
+    let ws = null;
+    let mediaRecorder = null;
+    let activeStream = null;
+    let finalSegments = [];
+    let currentInterim = "";
+    let isGenerating = false;
+    let autoTimer = null;
+    let lastSuggestedText = "";
+    let questionCount = 0;
+
+    const btnStart = document.getElementById("btnStart");
+    const btnStop = document.getElementById("btnStop");
+    const btnSuggest = document.getElementById("btnSuggest");
+    const btnClear = document.getElementById("btnClear");
+    const statusEl = document.getElementById("status");
+    const transcriptBox = document.getElementById("transcriptBox");
+    const suggestionBox = document.getElementById("suggestionBox");
+
+    function renderTranscript() {
+      const finals = finalSegments.join("\n");
+      transcriptBox.innerHTML = `${finals}\n<span class="interim">${currentInterim}</span>`;
+      transcriptBox.scrollTop = transcriptBox.scrollHeight;
+    }
+
+    async function startCapture() {
+      try {
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true
+        });
+
+        const audioTracks = displayStream.getAudioTracks();
+        if (audioTracks.length === 0) {
+          displayStream.getTracks().forEach(t => t.stop());
+          alert("Debes marcar la casilla 'Compartir también el audio de la pestaña'.");
+          return;
+        }
+
+        displayStream.getVideoTracks().forEach(t => t.stop());
+        activeStream = new MediaStream(audioTracks);
+
+        const lang = document.getElementById("langSelect").value;
+        const protocol = location.protocol === "https:" ? "wss" : "ws";
+        ws = new WebSocket(`${protocol}://${location.host}/ws/transcribe?lang=${lang}`);
+
+        ws.onopen = () => {
+          statusEl.textContent = "Escuchando pestaña...";
+          btnStart.disabled = true;
+          btnStop.disabled = false;
+
+          mediaRecorder = new MediaRecorder(activeStream, { mimeType: "audio/webm;codecs=opus" });
+          mediaRecorder.ondataavailable = (e) => {
+            if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+              ws.send(e.data);
+            }
+          };
+          mediaRecorder.start(250);
+        };
+
+        ws.onmessage = (event) => {
+          const msg = JSON.parse(event.data);
+          if (msg.is_final) {
+            finalSegments.push(msg.text);
+            if (finalSegments.length > 15) finalSegments.shift();
+            currentInterim = "";
+            renderTranscript();
+
+            const autoTrigger = document.getElementById("autoTrigger").checked;
+            if (autoTrigger) {
+              clearTimeout(autoTimer);
+              const delay = msg.speech_final ? 500 : 1200;
+              autoTimer = setTimeout(() => {
+                const currentText = finalSegments.slice(-6).join(" ").trim();
+                if (currentText.length >= 15 && currentText !== lastSuggestedText) {
+                  requestSuggestion();
+                }
+              }, delay);
+            }
+          } else {
+            currentInterim = msg.text;
+            renderTranscript();
+          }
+        };
+
+        ws.onclose = stopCapture;
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "Captura cancelada";
+      }
+    }
+
+    function stopCapture() {
+      clearTimeout(autoTimer);
+      if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+      if (activeStream) activeStream.getTracks().forEach(t => t.stop());
+      if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+      statusEl.textContent = "Detenido";
+    }
+
+    async function requestSuggestion() {
+      const recentContext = [...finalSegments.slice(-6), currentInterim].join(" ").trim();
+      if (!recentContext || isGenerating) return;
+
+      clearTimeout(autoTimer);
+      isGenerating = true;
+      lastSuggestedText = recentContext;
+      questionCount += 1;
+      statusEl.textContent = `Generando respuesta #${questionCount}...`;
+
+      // Crear tarjeta nueva sin borrar las anteriores
+      const card = document.createElement("div");
+      card.className = "suggestion-card";
+
+      const header = document.createElement("div");
+      header.className = "suggestion-header";
+      header.textContent = `Respuesta a pregunta ${questionCount}`;
+
+      const questionPreview = document.createElement("div");
+      questionPreview.className = "suggestion-question";
+      questionPreview.textContent = `"${recentContext}"`;
+
+      const body = document.createElement("div");
+      body.className = "suggestion-body";
+
+      card.appendChild(header);
+      card.appendChild(questionPreview);
+      card.appendChild(body);
+      suggestionBox.appendChild(card);
+      suggestionBox.scrollTop = suggestionBox.scrollHeight;
+
+      try {
+        const res = await fetch("/api/suggest", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: recentContext,
+            cv_context: document.getElementById("cvContext").value,
+            job_description: document.getElementById("jobDesc").value,
+          }),
+        });
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          body.textContent += decoder.decode(value, { stream: true });
+          suggestionBox.scrollTop = suggestionBox.scrollHeight;
+        }
+      } catch (err) {
+        body.textContent = "Error al conectar con el LLM.";
+      } finally {
+        isGenerating = false;
+        statusEl.textContent = activeStream ? "Escuchando pestaña..." : "Listo";
+      }
+    }
+
+    btnClear.addEventListener("click", () => {
+      suggestionBox.innerHTML = "";
+      transcriptBox.innerHTML = "";
+      finalSegments = [];
+      currentInterim = "";
+      lastSuggestedText = "";
+      questionCount = 0;
+    });
+
+    btnStart.addEventListener("click", startCapture);
+    btnStop.addEventListener("click", stopCapture);
+    btnSuggest.addEventListener("click", requestSuggestion);
+
+    window.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.code === "Space") {
+        e.preventDefault();
+        requestSuggestion();
+      }
+    });
+  </script>
+</body>
+</html>
